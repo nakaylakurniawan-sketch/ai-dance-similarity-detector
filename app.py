@@ -32,7 +32,7 @@ if model_path.exists():
 # DanceAI | AI Dance Similarity Detector
 # ------------------------------------------------------------
 st.set_page_config(
-    page_title="DanceAI | Dance Similarity",
+    page_title="DanceAI | Real-Time Dance",
     page_icon="💃",
     layout="wide",
 )
@@ -63,22 +63,21 @@ st.markdown(
     """
     <div class="hero">
       <h1>💃 DanceAI</h1>
-      <p>AI-powered dance movement similarity analyzer</p>
+      <p>Real-time dance movement comparison</p>
     </div>
     """,
     unsafe_allow_html=True,
 )
 
 st.write(
-    "Bandingkan video dance referensi dengan video latihanmu. "
-    "Sistem mengekstrak pose tubuh, menyelaraskan urutan gerakan, "
-    "lalu menghitung skor kemiripan."
+    "Tirukan gerakan dari satu video referensi sambil DanceAI merekam pose tubuhmu "
+    "melalui webcam. Setelah selesai, sistem membandingkan urutan gerakan menggunakan DTW."
 )
 
 st.info(
-    "Tips: gunakan video dengan satu orang, seluruh tubuh terlihat, "
-    "kamera relatif diam, dan gerakan yang sama. Untuk demo awal, "
-    "gunakan video pendek sekitar 5–20 detik."
+    "Cara menggunakan: 1) unggah satu video referensi, 2) nyalakan webcam, "
+    "3) tirukan gerakannya, lalu 4) klik Analyze webcam movement. "
+    "Gunakan video pendek sekitar 5–15 detik dan usahakan tubuh terlihat jelas."
 )
 
 mp_pose = mp.solutions.pose
@@ -271,179 +270,6 @@ def distance_to_score(distance: float) -> float:
     return round(float(np.clip(100.0 * math.exp(-2.0 * distance), 0, 100)), 1)
 
 
-def analyze(reference_bytes: bytes, user_bytes: bytes):
-    ref_raw, ref_visibility, ref_previews, ref_times = extract_pose_video(reference_bytes)
-    usr_raw, usr_visibility, usr_previews, usr_times = extract_pose_video(user_bytes)
-
-    ref = normalize_sequence(ref_raw)
-    usr = normalize_sequence(usr_raw)
-
-    overall_distance = dtw_distance(
-        ref, usr,
-        visibility_a=ref_visibility,
-        visibility_b=usr_visibility
-    )
-
-    arm_distance = dtw_distance(
-        ref, usr, ARM_POS,
-        ref_visibility, usr_visibility
-    )
-
-    leg_distance = dtw_distance(
-        ref, usr, LEG_POS,
-        ref_visibility, usr_visibility
-    )
-
-    torso_distance = dtw_distance(
-        ref, usr, TORSO_POS,
-        ref_visibility, usr_visibility
-    )
-
-    return {
-        "reference_frames": ref_raw,
-        "user_frames": usr_raw,
-        "reference_previews": ref_previews,
-        "user_previews": usr_previews,
-        "reference_times": ref_times,
-        "user_times": usr_times,
-        "overall": distance_to_score(overall_distance),
-        "arms": distance_to_score(arm_distance),
-        "legs": distance_to_score(leg_distance),
-        "torso": distance_to_score(torso_distance),
-        "distance": overall_distance,
-    }
-
-
-# Upload interface
-left, right = st.columns(2)
-with left:
-    st.subheader("1. Reference dance")
-    reference_file = st.file_uploader(
-        "Upload video referensi",
-        type=["mp4", "mov", "avi", "m4v"],
-        key="reference",
-    )
-    if reference_file:
-        st.video(reference_file)
-
-with right:
-    st.subheader("2. Your dance")
-    user_file = st.file_uploader(
-        "Upload video latihanmu",
-        type=["mp4", "mov", "avi", "m4v"],
-        key="user",
-    )
-    if user_file:
-        st.video(user_file)
-
-st.caption(
-    "Batas demo: maksimal 50 MB per video. Pemrosesan mengambil hingga "
-    "75 frame sampel per video agar lebih ringan."
-)
-
-analyze_button = st.button(
-    "✨ Analyze dance movement",
-    type="primary",
-    use_container_width=True,
-    disabled=(reference_file is None or user_file is None),
-)
-
-if analyze_button:
-    if reference_file is None or user_file is None:
-        st.warning("Upload kedua video terlebih dahulu.")
-    elif reference_file.size > 50 * 1024 * 1024 or user_file.size > 50 * 1024 * 1024:
-        st.error("Ukuran setiap video maksimal 50 MB untuk prototype ini.")
-    else:
-        try:
-            with st.spinner("Menganalisis pose dan membandingkan gerakan..."):
-                result = analyze(reference_file.getvalue(), user_file.getvalue())
-            st.session_state["dance_result"] = result
-        except Exception as exc:
-            st.session_state.pop("dance_result", None)
-            st.error(f"Analisis belum berhasil: {exc}")
-            st.markdown(
-                "**Coba periksa:** seluruh tubuh terlihat, video tidak rusak, "
-                "dan format video didukung."
-            )
-
-result = st.session_state.get("dance_result")
-
-if result:
-    st.divider()
-    st.header("📊 Analysis result")
-
-    metric1, metric2, metric3, metric4 = st.columns(4)
-    metric1.metric("Overall similarity", f'{result["overall"]}%')
-    metric2.metric("Arm movement", f'{result["arms"]}%')
-    metric3.metric("Leg movement", f'{result["legs"]}%')
-    metric4.metric("Torso movement", f'{result["torso"]}%')
-
-    if result["overall"] >= 85:
-        interpretation = "Gerakan yang terdeteksi sangat mirip pada video ini."
-    elif result["overall"] >= 70:
-        interpretation = "Gerakan cukup mirip, tetapi masih ada perbedaan."
-    elif result["overall"] >= 50:
-        interpretation = "Kemiripan sedang. Coba perhatikan kembali urutan gerak."
-    else:
-        interpretation = "Gerakan cukup berbeda dari referensi. Coba ulangi dengan posisi kamera yang serupa."
-
-    st.info(
-        f"**Interpretasi skor:** {interpretation}\n\n"
-        "Skor merupakan indikator heuristik dari jarak landmark dan DTW, "
-        "bukan probabilitas atau penilaian profesional atas kualitas dance."
-    )
-
-    chart_data = pd.DataFrame({
-        "Bagian tubuh": ["Arms", "Legs", "Torso"],
-        "Similarity (%)": [
-            result["arms"],
-            result["legs"],
-            result["torso"],
-        ],
-    })
-    st.subheader("Body-part comparison")
-    st.bar_chart(chart_data, x="Bagian tubuh", y="Similarity (%)")
-
-    st.subheader("Pose visualization")
-    ref_col, user_col = st.columns(2)
-    ref_mid = result["reference_previews"][len(result["reference_previews"]) // 2]
-    user_mid = result["user_previews"][len(result["user_previews"]) // 2]
-
-    with ref_col:
-        st.markdown("**Reference pose**")
-        st.image(ref_mid, use_container_width=True)
-        st.caption(f'{len(result["reference_frames"])} pose frames detected')
-
-    with user_col:
-        st.markdown("**Your pose**")
-        st.image(user_mid, use_container_width=True)
-        st.caption(f'{len(result["user_frames"])} pose frames detected')
-
-    st.caption(
-        f'Normalized DTW distance: {result["distance"]:.4f}. '
-        "Nilai jarak yang lebih kecil menunjukkan landmark yang lebih dekat."
-    )
-
-    st.download_button(
-        "Download result summary",
-        data=(
-            "AI Dance Similarity Detector\n"
-            f'Overall similarity: {result["overall"]}%\n'
-            f'Arm similarity: {result["arms"]}%\n'
-            f'Leg similarity: {result["legs"]}%\n'
-            f'Torso similarity: {result["torso"]}%\n'
-            f'Normalized DTW distance: {result["distance"]:.4f}\n'
-            "Note: scores are heuristic indicators, not validated probabilities.\n"
-        ),
-        file_name="dance_similarity_result.txt",
-        mime="text/plain",
-    )
-
-st.divider()
-st.caption(
-    "Prototype akademik — MediaPipe Pose + Dynamic Time Warping. "
-    "Video diproses saat analisis berlangsung dan tidak disimpan sebagai database."
-)
 
 # ------------------------------------------------------------
 # REAL-TIME WEBCAM + POSE RECORDING + DTW COMPARISON
@@ -557,15 +383,10 @@ class PoseRecordingProcessor(VideoProcessorBase):
 
 
 st.divider()
-st.header("🎥 Real-time Dance Comparison")
+st.header("🎥 Mulai latihan dengan webcam")
 st.write(
-    "Upload satu video referensi, aktifkan webcam, lalu tirukan gerakannya. "
-    "DanceAI akan merekam urutan pose dari webcam dan membandingkannya dengan referensi."
-)
-st.info(
-    "Untuk tahap ini, skor dihitung setelah kamu selesai menari dan menekan tombol "
-    "Analyze webcam movement. Kamera harus tetap aktif saat tombol tersebut ditekan. "
-    "Gunakan video referensi pendek sekitar 5–15 detik."
+    "Unggah satu video referensi di bawah ini. Nyalakan kamera, tirukan gerakannya, "
+    "dan tekan tombol analisis setelah selesai."
 )
 
 realtime_reference_file = st.file_uploader(
@@ -682,7 +503,7 @@ if st.button(
 
 webcam_result = st.session_state.get("webcam_dance_result")
 if webcam_result:
-    st.subheader("📊 Webcam dance analysis result")
+    st.subheader("📊 Hasil perbandingan gerakan")
     score1, score2, score3, score4 = st.columns(4)
     score1.metric("Overall similarity", f'{webcam_result["overall"]}%')
     score2.metric("Arm movement", f'{webcam_result["arms"]}%')
@@ -702,7 +523,7 @@ if webcam_result:
         f'Jarak DTW ternormalisasi: {webcam_result["distance"]:.4f}. '
         f'Referensi: {webcam_result["reference_frames"]} sampel pose; '
         f'webcam: {webcam_result["webcam_frames"]} sampel pose. '
-        "Skor ini merupakan indikator heuristik, bukan probabilitas atau penilaian profesional."
+        "Skor merupakan indikator heuristik, bukan probabilitas atau penilaian profesional."
     )
 
     st.download_button(
