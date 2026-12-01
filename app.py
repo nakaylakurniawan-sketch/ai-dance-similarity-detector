@@ -7,7 +7,8 @@ import mediapipe as mp
 import numpy as np
 import pandas as pd
 import streamlit as st
-from streamlit_webrtc import webrtc_streamer
+import av
+from streamlit_webrtc import VideoProcessorBase, webrtc_streamer
 
 import os
 from pathlib import Path
@@ -443,19 +444,100 @@ st.caption(
 )
 
 # ------------------------------------------------------------
-# REAL-TIME WEBCAM TEST
+# REAL-TIME WEBCAM + MEDIAPIPE POSE
 # ------------------------------------------------------------
+
+class PoseVideoProcessor(VideoProcessorBase):
+    """Detect pose on a reduced frame, but return the original-resolution image."""
+
+    def __init__(self):
+        self.pose = mp_pose.Pose(
+            static_image_mode=False,
+            model_complexity=1,
+            smooth_landmarks=True,
+            enable_segmentation=False,
+            min_detection_confidence=0.5,
+            min_tracking_confidence=0.5,
+        )
+
+    def recv(self, frame):
+        # Keep the original camera frame for a sharper preview.
+        original = frame.to_ndarray(format="bgr24")
+        output = original.copy()
+
+        # Resize only the copy used by MediaPipe to reduce cloud processing load.
+        height, width = original.shape[:2]
+        process_width = 640
+        if width > process_width:
+            process_height = max(1, int(height * process_width / width))
+            process_frame = cv2.resize(
+                original,
+                (process_width, process_height),
+                interpolation=cv2.INTER_AREA,
+            )
+        else:
+            process_frame = original
+
+        rgb = cv2.cvtColor(process_frame, cv2.COLOR_BGR2RGB)
+        results = self.pose.process(rgb)
+
+        if results.pose_landmarks:
+            # Landmark coordinates are normalized, so they can be drawn
+            # directly on the original-resolution frame.
+            mp_drawing.draw_landmarks(
+                output,
+                results.pose_landmarks,
+                mp_pose.POSE_CONNECTIONS,
+            )
+            status_text = "Pose detected"
+            status_color = (40, 180, 80)
+        else:
+            status_text = "No pose detected - move into camera view"
+            status_color = (230, 150, 40)
+
+        font_scale = max(0.6, min(width / 1100.0, 0.9))
+        cv2.putText(
+            output,
+            status_text,
+            (16, 34),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            font_scale,
+            status_color,
+            2,
+            cv2.LINE_AA,
+        )
+
+        return av.VideoFrame.from_ndarray(output, format="bgr24")
+
+
 st.divider()
 st.header("📷 Real-time Dance Camera")
 st.write(
-    "Aktifkan webcam untuk melihat video secara langsung. "
-    "Pada tahap ini, fitur hanya menguji koneksi kamera; "
-    "deteksi pose dan perbandingan gerakan akan ditambahkan setelah kamera berhasil."
+    "Aktifkan webcam dan berdirilah di depan kamera. "
+    "DanceAI akan mendeteksi pose tubuh dan menggambar titik serta garis kerangka "
+    "secara langsung. Untuk hasil terbaik, usahakan tubuh terlihat jelas."
+)
+st.caption(
+    "Kamera meminta resolusi hingga 720p jika perangkat mendukung. "
+    "Pose diproses pada ukuran yang lebih kecil agar pemrosesan cloud tetap ringan."
 )
 
 webrtc_streamer(
-    key="danceai-webcam-test",
-    media_stream_constraints={"video": True, "audio": False},
+    key="danceai-pose-webcam-hq",
+    video_processor_factory=PoseVideoProcessor,
+    media_stream_constraints={
+        "video": {
+            "width": {"ideal": 1280},
+            "height": {"ideal": 720},
+            "frameRate": {"ideal": 24, "max": 30},
+        },
+        "audio": False,
+    },
+    video_html_attrs={
+        "style": {"width": "100%", "max-width": "900px", "height": "auto"},
+        "controls": False,
+        "autoPlay": True,
+    },
     rtc_configuration={
         "iceServers": [
             {"urls": ["stun:stun.l.google.com:19302"]}
