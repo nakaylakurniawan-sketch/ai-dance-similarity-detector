@@ -7,6 +7,7 @@ import mediapipe as mp
 import numpy as np
 import pandas as pd
 import streamlit as st
+from streamlit_webrtc import webrtc_streamer
 
 import os
 from pathlib import Path
@@ -439,4 +440,25 @@ st.divider()
 st.caption(
     "Prototype akademik — MediaPipe Pose + Dynamic Time Warping. "
     "Video diproses saat analisis berlangsung dan tidak disimpan sebagai database."
+)
+
+# ------------------------------------------------------------
+# REAL-TIME WEBCAM TEST
+# ------------------------------------------------------------
+st.divider()
+st.header("📷 Real-time Dance Camera")
+st.write(
+    "Aktifkan webcam untuk melihat video secara langsung. "
+    "Pada tahap ini, fitur hanya menguji koneksi kamera; "
+    "deteksi pose dan perbandingan gerakan akan ditambahkan setelah kamera berhasil."
+)
+
+webrtc_streamer(
+    key="danceai-webcam-test",
+    media_stream_constraints={"video": True, "audio": False},
+    rtc_configuration={
+        "iceServers": [
+            {"urls": ["stun:stun.l.google.com:19302"]}
+        ]
+    },
 )
