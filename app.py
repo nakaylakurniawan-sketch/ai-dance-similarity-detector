@@ -1,5 +1,7 @@
 import math
 import tempfile
+import threading
+import time
 from pathlib import Path
 
 import cv2
@@ -444,11 +446,11 @@ st.caption(
 )
 
 # ------------------------------------------------------------
-# REAL-TIME WEBCAM + MEDIAPIPE POSE
+# REAL-TIME WEBCAM + POSE RECORDING + DTW COMPARISON
 # ------------------------------------------------------------
 
-class PoseVideoProcessor(VideoProcessorBase):
-    """Detect pose on a reduced frame, but return the original-resolution image."""
+class PoseRecordingProcessor(VideoProcessorBase):
+    """Detect pose live and keep a small, thread-safe sequence for DTW."""
 
     def __init__(self):
         self.pose = mp_pose.Pose(
@@ -459,13 +461,32 @@ class PoseVideoProcessor(VideoProcessorBase):
             min_detection_confidence=0.5,
             min_tracking_confidence=0.5,
         )
+        self.lock = threading.Lock()
+        self.poses = []
+        self.visibilities = []
+        self.last_sample_time = 0.0
+        self.sample_interval = 0.20  # approximately 5 pose samples per second
+        self.max_samples = 75
+
+    def get_recording(self):
+        """Return a safe copy of the recorded pose and visibility sequences."""
+        with self.lock:
+            if not self.poses:
+                return (
+                    np.empty((0, 33, 3), dtype=np.float32),
+                    np.empty((0, len(BODY_IDS)), dtype=np.float32),
+                )
+            return (
+                np.asarray(self.poses, dtype=np.float32).copy(),
+                np.asarray(self.visibilities, dtype=np.float32).copy(),
+            )
 
     def recv(self, frame):
-        # Keep the original camera frame for a sharper preview.
+        # Keep the original camera frame for a clear preview.
         original = frame.to_ndarray(format="bgr24")
         output = original.copy()
 
-        # Resize only the copy used by MediaPipe to reduce cloud processing load.
+        # Resize only the image sent to MediaPipe to reduce cloud processing load.
         height, width = original.shape[:2]
         process_width = 640
         if width > process_width:
@@ -480,21 +501,46 @@ class PoseVideoProcessor(VideoProcessorBase):
 
         rgb = cv2.cvtColor(process_frame, cv2.COLOR_BGR2RGB)
         results = self.pose.process(rgb)
+        status_text = "No pose detected - move into camera view"
+        status_color = (230, 150, 40)
 
         if results.pose_landmarks:
-            # Landmark coordinates are normalized, so they can be drawn
-            # directly on the original-resolution frame.
-            mp_drawing.draw_landmarks(
-                output,
-                results.pose_landmarks,
-                mp_pose.POSE_CONNECTIONS,
+            landmarks = results.pose_landmarks.landmark
+            coords = np.asarray(
+                [[lm.x, lm.y, lm.z] for lm in landmarks],
+                dtype=np.float32,
             )
-            status_text = "Pose detected"
-            status_color = (40, 180, 80)
-        else:
-            status_text = "No pose detected - move into camera view"
-            status_color = (230, 150, 40)
+            visibility = np.asarray(
+                [lm.visibility for lm in landmarks],
+                dtype=np.float32,
+            )
 
+            if float(np.mean(visibility[BODY_IDS])) >= 0.30:
+                mp_drawing.draw_landmarks(
+                    output,
+                    results.pose_landmarks,
+                    mp_pose.POSE_CONNECTIONS,
+                )
+                status_text = "Pose detected"
+                status_color = (40, 180, 80)
+
+                now = time.monotonic()
+                with self.lock:
+                    if (
+                        len(self.poses) < self.max_samples
+                        and now - self.last_sample_time >= self.sample_interval
+                    ):
+                        self.poses.append(coords)
+                        self.visibilities.append(visibility[BODY_IDS].copy())
+                        self.last_sample_time = now
+                    recorded_count = len(self.poses)
+            else:
+                recorded_count = len(self.poses)
+        else:
+            with self.lock:
+                recorded_count = len(self.poses)
+
+        status_text = f"{status_text} | recorded: {recorded_count} frames"
         font_scale = max(0.6, min(width / 1100.0, 0.9))
         cv2.putText(
             output,
@@ -511,25 +557,40 @@ class PoseVideoProcessor(VideoProcessorBase):
 
 
 st.divider()
-st.header("📷 Real-time Dance Camera")
+st.header("🎥 Real-time Dance Comparison")
 st.write(
-    "Aktifkan webcam dan berdirilah di depan kamera. "
-    "DanceAI akan mendeteksi pose tubuh dan menggambar titik serta garis kerangka "
-    "secara langsung. Untuk hasil terbaik, usahakan tubuh terlihat jelas."
+    "Upload satu video referensi, aktifkan webcam, lalu tirukan gerakannya. "
+    "DanceAI akan merekam urutan pose dari webcam dan membandingkannya dengan referensi."
 )
-st.caption(
-    "Kamera meminta resolusi hingga 720p jika perangkat mendukung. "
-    "Pose diproses pada ukuran yang lebih kecil agar pemrosesan cloud tetap ringan."
+st.info(
+    "Untuk tahap ini, skor dihitung setelah kamu selesai menari dan menekan tombol "
+    "Analyze webcam movement. Kamera harus tetap aktif saat tombol tersebut ditekan. "
+    "Gunakan video referensi pendek sekitar 5–15 detik."
 )
 
-webrtc_streamer(
-    key="danceai-pose-webcam-hq",
-    video_processor_factory=PoseVideoProcessor,
+realtime_reference_file = st.file_uploader(
+    "Upload video referensi untuk mode webcam",
+    type=["mp4", "mov", "avi", "m4v"],
+    key="realtime_reference_video",
+)
+
+if realtime_reference_file is not None:
+    st.video(realtime_reference_file)
+
+st.caption(
+    "Mode seimbang: kamera meminta resolusi hingga 540p pada 24 FPS jika perangkat mendukung. "
+    "MediaPipe memproses gambar dengan lebar maksimal 640 piksel dan menyimpan sampel pose "
+    "sekitar 5 kali per detik (maksimal 75 sampel)."
+)
+
+realtime_ctx = webrtc_streamer(
+    key="danceai-pose-recording-webcam",
+    video_processor_factory=PoseRecordingProcessor,
     media_stream_constraints={
         "video": {
-            "width": {"ideal": 1280},
-            "height": {"ideal": 720},
-            "frameRate": {"ideal": 24, "max": 30},
+            "width": {"ideal": 960},
+            "height": {"ideal": 540},
+            "frameRate": {"ideal": 24, "max": 24},
         },
         "audio": False,
     },
@@ -544,3 +605,117 @@ webrtc_streamer(
         ]
     },
 )
+
+st.caption(
+    "Urutan pose tersimpan saat webcam berjalan. Setelah selesai menari, jangan tekan STOP dulu; "
+    "tekan tombol analisis di bawah ketika kamera masih aktif."
+)
+
+if st.button(
+    "✨ Analyze webcam movement",
+    type="primary",
+    use_container_width=True,
+    key="analyze_webcam_movement",
+):
+    if realtime_reference_file is None:
+        st.warning("Upload video referensi terlebih dahulu.")
+    elif realtime_ctx.video_processor is None:
+        st.warning("Aktifkan webcam dengan tombol START terlebih dahulu.")
+    else:
+        try:
+            with st.spinner("Mengekstrak pose referensi dan membandingkan gerakan webcam..."):
+                ref_raw, ref_visibility, _, _ = extract_pose_video(
+                    realtime_reference_file.getvalue(),
+                    sample_fps=5,
+                    max_frames=75,
+                )
+                live_raw, live_visibility = realtime_ctx.video_processor.get_recording()
+
+                if len(live_raw) < 3:
+                    raise ValueError(
+                        "Pose dari webcam belum cukup terekam. Pastikan tubuh terlihat, "
+                        "webcam aktif, lalu bergerak beberapa detik sebelum menekan Analyze."
+                    )
+
+                ref_normalized = normalize_sequence(ref_raw)
+                live_normalized = normalize_sequence(live_raw)
+
+                overall_distance = dtw_distance(
+                    ref_normalized,
+                    live_normalized,
+                    visibility_a=ref_visibility,
+                    visibility_b=live_visibility,
+                )
+                arm_distance = dtw_distance(
+                    ref_normalized,
+                    live_normalized,
+                    ARM_POS,
+                    ref_visibility,
+                    live_visibility,
+                )
+                leg_distance = dtw_distance(
+                    ref_normalized,
+                    live_normalized,
+                    LEG_POS,
+                    ref_visibility,
+                    live_visibility,
+                )
+                torso_distance = dtw_distance(
+                    ref_normalized,
+                    live_normalized,
+                    TORSO_POS,
+                    ref_visibility,
+                    live_visibility,
+                )
+
+                st.session_state["webcam_dance_result"] = {
+                    "overall": distance_to_score(overall_distance),
+                    "arms": distance_to_score(arm_distance),
+                    "legs": distance_to_score(leg_distance),
+                    "torso": distance_to_score(torso_distance),
+                    "distance": overall_distance,
+                    "reference_frames": len(ref_raw),
+                    "webcam_frames": len(live_raw),
+                }
+        except Exception as exc:
+            st.error(f"Analisis webcam belum berhasil: {exc}")
+
+webcam_result = st.session_state.get("webcam_dance_result")
+if webcam_result:
+    st.subheader("📊 Webcam dance analysis result")
+    score1, score2, score3, score4 = st.columns(4)
+    score1.metric("Overall similarity", f'{webcam_result["overall"]}%')
+    score2.metric("Arm movement", f'{webcam_result["arms"]}%')
+    score3.metric("Leg movement", f'{webcam_result["legs"]}%')
+    score4.metric("Torso movement", f'{webcam_result["torso"]}%')
+
+    realtime_chart = pd.DataFrame({
+        "Bagian tubuh": ["Arms", "Legs", "Torso"],
+        "Similarity (%)": [
+            webcam_result["arms"],
+            webcam_result["legs"],
+            webcam_result["torso"],
+        ],
+    })
+    st.bar_chart(realtime_chart, x="Bagian tubuh", y="Similarity (%)")
+    st.caption(
+        f'Jarak DTW ternormalisasi: {webcam_result["distance"]:.4f}. '
+        f'Referensi: {webcam_result["reference_frames"]} sampel pose; '
+        f'webcam: {webcam_result["webcam_frames"]} sampel pose. '
+        "Skor ini merupakan indikator heuristik, bukan probabilitas atau penilaian profesional."
+    )
+
+    st.download_button(
+        "Download webcam result",
+        data=(
+            "DanceAI - Webcam Dance Comparison\n"
+            f'Overall similarity: {webcam_result["overall"]}%\n'
+            f'Arm similarity: {webcam_result["arms"]}%\n'
+            f'Leg similarity: {webcam_result["legs"]}%\n'
+            f'Torso similarity: {webcam_result["torso"]}%\n'
+            f'DTW distance: {webcam_result["distance"]:.4f}\n'
+            "Note: heuristic indicator, not validated probability.\n"
+        ),
+        file_name="danceai_webcam_result.txt",
+        mime="text/plain",
+    )
